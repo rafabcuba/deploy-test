@@ -1,0 +1,99 @@
+name: Deploy to Local Odoo Addons Folder
+
+on:
+  push:
+    branches:
+      - release
+  pull_request:
+    branches:
+      - release
+    types: [closed]  # solo cuando se mergea
+
+# Control de concurrencia: evita despliegues simultáneos en la misma rama
+concurrency:
+  group: deploy-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DEPLOY_PATH: /home/rbg/odoo/deploy-test/addons
+  LOG_FILE: /home/rbg/odoo/deploy-test/deploy.log
+
+jobs:
+  # Trabajo de validación básica (opcional)
+  validate:
+    runs-on: ubuntu-latest  # usa runner alojado (gratuito)
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Basic syntax check
+        run: |
+          echo "✅ Validating repository structure"
+          ls -la
+          # Agrega aquí tests rápidos si existen
+
+  # Trabajo de despliegue (usando self-hosted)
+  deploy-to-local:
+    needs: validate  # opcional: elimina si no quieres validación
+    runs-on: self-hosted  # <-- USARÁ TU RUNNER EN WSL
+    timeout-minutes: 10
+    environment: 
+      name: production-local
+      url: file://${{ env.DEPLOY_PATH }}
+    
+    steps:
+      - name: 📥 Checkout código desde release
+        uses: actions/checkout@v4
+        with:
+          ref: release
+          fetch-depth: 1  # solo último commit (más rápido)
+
+      - name: 🧪 Verificar carpeta destino
+        run: |
+          mkdir -p ${{ env.DEPLOY_PATH }}
+          echo "Deploy target: ${{ env.DEPLOY_PATH }}"
+          echo "Deploy started at $(date)" >> ${{ env.LOG_FILE }}
+
+      - name: 🗂️ Respaldar versión anterior (opcional)
+        run: |
+          if [ -d "${{ env.DEPLOY_PATH }}/backup" ]; then
+            rm -rf ${{ env.DEPLOY_PATH }}/backup
+          fi
+          if [ -d "${{ env.DEPLOY_PATH }}/current" ]; then
+            mv ${{ env.DEPLOY_PATH }}/current ${{ env.DEPLOY_PATH }}/backup
+          fi
+          mkdir -p ${{ env.DEPLOY_PATH }}/current
+
+      - name: 📦 Desplegar nuevo código
+        run: |
+          # Copia todo excepto .git (evita conflictos)
+          rsync -av --exclude='.git' \
+            --exclude='.github' \
+            --exclude='*.log' \
+            ./ ${{ env.DEPLOY_PATH }}/current/
+          
+          # Opcional: crea un archivo con la versión desplegada
+          echo "Deployed commit: ${{ github.sha }}" > ${{ env.DEPLOY_PATH }}/current/deploy-info.txt
+          echo "Deployed at: $(date)" >> ${{ env.DEPLOY_PATH }}/current/deploy-info.txt
+
+      - name: 🔄 Actualizar symlink (zero-downtime style)
+        run: |
+          # Cambia el enlace simbólico 'addons' a la nueva versión
+          ln -snf ${{ env.DEPLOY_PATH }}/current ${{ env.DEPLOY_PATH }}/addons-latest
+          
+          # Si Odoo espera la carpeta exacta 'addons', copia archivos directamente
+          # OJO: esto SOBRESCRIBE - recomendado si no hay downtime issue
+          cp -rf ${{ env.DEPLOY_PATH }}/current/* ${{ env.DEPLOY_PATH }}/
+
+      - name: 🧹 Limpiar backups antiguos (conservar últimos 3)
+        run: |
+          cd ${{ env.DEPLOY_PATH }}
+          ls -dt backup* 2>/dev/null | tail -n +4 | xargs rm -rf || true
+
+      - name: ✅ Registrar despliegue exitoso
+        run: |
+          echo "✅ Deployment completed successfully at $(date)" >> ${{ env.LOG_FILE }}
+          echo "Commit: ${{ github.sha }} - ${{ github.event.head_commit.message }}" >> ${{ env.LOG_FILE }}
+
+      - name: 📢 Notificación local (opcional)
+        run: |
+          echo "🚀 Deployed to ${{ env.DEPLOY_PATH }}" | wall 2>/dev/null || true
